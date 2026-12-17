@@ -1,0 +1,111 @@
+name: Build Android APK (FOSS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-foss-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate exported source
+        run: python3 android/scripts/validate-research-export.py
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager --install "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018"
+          yes | sdkmanager --licenses
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.6"
+          cache-dependency-path: android/vendor/cloudflared/go.sum
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential make maven pkg-config libssl-dev unzip
+
+      - name: Fetch pinned native dependencies
+        working-directory: android
+        run: |
+          git clone --filter=blob:none https://github.com/cloudflare/cloudflared.git vendor/cloudflared
+          git -C vendor/cloudflared checkout --detach 66587173e2cd5b2ea6d495e97aec6551e5e18c30
+          git clone --filter=blob:none https://github.com/danielealbano/ngrok-java.git vendor/ngrok-java
+          git -C vendor/ngrok-java checkout --detach f7f662ae3c9fddda282118a287bb94ad877d61e6
+          test "$(git -C vendor/cloudflared rev-parse HEAD)" = "66587173e2cd5b2ea6d495e97aec6551e5e18c30"
+          test "$(git -C vendor/ngrok-java rev-parse HEAD)" = "f7f662ae3c9fddda282118a287bb94ad877d61e6"
+
+      - name: Build native Android libraries
+        working-directory: android
+        env:
+          JAVA_HOME_17: ${{ env.JAVA_HOME }}
+        run: |
+          rustc --version
+          go version
+          mvn --version
+          make compile-cloudflared compile-ngrok-native
+
+      - name: Run static analysis
+        working-directory: android
+        run: |
+          sh ./gradlew --no-daemon --max-workers=4 ktlintCheck detekt
+
+      - name: Build FOSS debug APK
+        working-directory: android
+        run: |
+          sh ./gradlew --no-daemon --max-workers=4 \
+            -PVERSION_NAME=0.0.0-research+${GITHUB_SHA::8} \
+            -PVERSION_CODE=${GITHUB_RUN_NUMBER} \
+            :app:assembleFossDebug
+
+      - name: Verify APK and accessibility configuration
+        working-directory: android
+        run: |
+          APK="app/build/outputs/apk/foss/debug/app-foss-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:"
+          python3 scripts/verify-accessibility-config.py "$APK" --aapt2 "$ANDROID_HOME/build-tools/37.0.0/aapt2"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-use-foss-debug-${{ github.run_number }}
+          path: android/app/build/outputs/apk/foss/debug/app-foss-debug.apk
+          if-no-files-found: error
+          retention-days: 14
